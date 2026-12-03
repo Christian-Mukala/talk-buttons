@@ -17,6 +17,7 @@ const SHELL = [
   "./js/media.js",
   "./js/audio.js",
   "./js/events.js",
+  "./js/listen.js",
   "./js/board.js",
   "./js/practice.js",
   "./js/admin.js",

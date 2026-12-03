@@ -10,6 +10,10 @@ both built with the standard library. Nothing here is real or personal.
 Tokens:   device-token (role device)     admin-token (role admin)
 Debug:    GET /_debug/state   -> everything the mock has stored (no token)
           POST /_debug/bump   -> bump the board version (no token)
+          POST /_debug/listen -> {"replies": [{"kind": "yesno", "buttons": ["b_chips"], "tab": "", "text": "..."}]}
+                                 queues what the next /api/listen calls answer. Extra kinds for
+                                 tests: "fail" (HTTP 500) and "slow" (answers after 9.5 s).
+                                 With nothing queued, /api/listen answers kind "reply".
 """
 import argparse
 import base64
@@ -37,6 +41,8 @@ EVENTS = {}  # id -> event (de-duplicated by id, as the contract says)
 BATCHES = []  # one entry per POST /api/events, for tests
 NOTES = {"text": ""}
 PREVIEWS = []  # texts sent to /api/tts-preview, for tests
+LISTEN_QUEUE = []  # replies the next /api/listen calls will give (set with POST /_debug/listen)
+LISTENS = []       # what each /api/listen call looked like (never the audio itself)
 PAIR_BASE = "http://localhost:8000/"
 ORIGIN_OK = re.compile(r"^(https://christian-mukala\.github\.io|http://(localhost|127\.0\.0\.1)(:\d+)?)$")
 
@@ -324,7 +330,8 @@ class Handler(BaseHTTPRequestHandler):
         if base == "/_debug/state":
             with LOCK:
                 return self.send_json({"board": BOARD, "events": list(EVENTS.values()), "batches": BATCHES,
-                                       "notes": NOTES, "tokens": TOKENS, "previews": PREVIEWS})
+                                       "notes": NOTES, "tokens": TOKENS, "previews": PREVIEWS,
+                                       "listens": LISTENS, "listen_queue": LISTEN_QUEUE})
         if not base.startswith("/api/"):
             return self.fail(404, "not found")
         me = self.who()
@@ -356,6 +363,17 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 bump()
             return self.send_json({"ok": True, "version": BOARD["version"]})
+        if base == "/_debug/listen":
+            try:
+                body = self.read_json()
+            except Exception as e:
+                return self.fail(400, "bad JSON: %s" % e)
+            with LOCK:
+                del LISTEN_QUEUE[:]
+                LISTEN_QUEUE.extend(body.get("replies") or [])
+            return self.send_json({"ok": True, "queued": len(LISTEN_QUEUE)})
+        if base == "/api/listen":
+            return self.listen()
         if not base.startswith("/api/"):
             return self.fail(404, "not found")
         me = self.who()
@@ -416,6 +434,53 @@ class Handler(BaseHTTPRequestHandler):
                 TOKENS[token] = {"role": role, "name": name}
                 return self.send_json({"token": token, "pair_url": PAIR_BASE + "#pair=" + token})
         self.fail(404, "not found")
+
+    def listen(self):
+        """Stands in for the real speech-to-text: checks the WAV, then answers from the queue."""
+        me = self.who()
+        if not me:
+            return self.fail(401, "bad or missing token")
+        try:
+            body = self.read_json()
+        except Exception as e:
+            return self.fail(400, "bad JSON: %s" % e)
+        info = {"role": me["role"], "button_id": body.get("button_id"), "conv_id": body.get("conv_id"),
+                "valid": False, "why": ""}
+        try:
+            b64 = body.get("wav_b64") or ""
+            if len(b64) > 1600000:
+                raise ValueError("too large")
+            raw = base64.b64decode(b64, validate=True)
+            if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE" or raw[12:16] != b"fmt " or raw[36:40] != b"data":
+                raise ValueError("not a plain 44-byte-header WAV")
+            fmt, channels, rate, _, _, bits = struct.unpack("<HHIIHH", raw[20:36])
+            data_len = struct.unpack("<I", raw[40:44])[0]
+            samples = struct.unpack("<%dh" % ((len(raw) - 44) // 2), raw[44:44 + ((len(raw) - 44) // 2) * 2])
+            peak = max((abs(x) for x in samples), default=0)
+            info.update({"format": fmt, "channels": channels, "rate": rate, "bits": bits,
+                         "seconds": round(len(samples) / float(rate or 1), 2), "data_len_ok": data_len == len(raw) - 44,
+                         "peak": peak})
+            info["valid"] = (fmt == 1 and channels == 1 and rate == 16000 and bits == 16
+                             and info["data_len_ok"] and 0 < info["seconds"] <= 12.5)
+        except Exception as e:
+            info["why"] = str(e)
+        with LOCK:
+            reply = dict(LISTEN_QUEUE.pop(0)) if LISTEN_QUEUE else {"kind": "reply"}
+            info["answered"] = reply.get("kind")
+            LISTENS.append(info)
+        kind = reply.get("kind", "reply")
+        if kind == "fail":
+            return self.fail(500, "listen failed (test)")
+        if kind == "slow":
+            import time
+            time.sleep(9.5)
+            kind = "reply"
+        if not info["valid"] or kind == "none":
+            return self.send_json({"heard": False, "kind": "none", "buttons": [], "tab": ""})
+        out = {"heard": True, "kind": kind, "buttons": reply.get("buttons") or [], "tab": reply.get("tab") or ""}
+        if me["role"] == "admin":
+            out["text"] = reply.get("text") or "sample words"
+        self.send_json(out)
 
     def save_button(self, body):
         for k in ("tab", "label", "say"):

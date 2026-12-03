@@ -13,22 +13,31 @@ player.preload = "auto";
 player.setAttribute("playsinline", "");
 
 let unlocked = false;
+let sessionType = "playback";
+
+/**
+ * iPhone audio session: "playback" plays with the silent switch on;
+ * "play-and-record" is needed while the microphone is open, or the sound can
+ * move to the earpiece. No effect where the API does not exist.
+ */
+export function setAudioSessionType(type) {
+  sessionType = type;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = type;
+  } catch (e) { /* not supported */ }
+}
 let playToken = 0;
 let speaking = false;
 
 export function isSpeaking() { return speaking; }
 
 export function setupAudio() {
-  try {
-    if (navigator.audioSession) navigator.audioSession.type = "playback";
-  } catch (e) { /* not supported */ }
+  setAudioSessionType(sessionType);
 
   const unlock = () => {
     if (unlocked) return;
     unlocked = true;
-    try {
-      if (navigator.audioSession) navigator.audioSession.type = "playback";
-    } catch (e) { /* ignore */ }
+    setAudioSessionType(sessionType);
     // Only prime the element if nothing real is about to play on it.
     if (!speaking) {
       player.src = SILENCE;

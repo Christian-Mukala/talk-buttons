@@ -2,4 +2,4 @@
 // Loaded by index.html (classic script) and by sw.js (importScripts).
 // Bump this on every release: it renames the shell cache, which makes
 // phones pick up the new files on their own.
-self.TB_VERSION = "1.0.0";
+self.TB_VERSION = "1.1.0";

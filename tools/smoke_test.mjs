@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -43,6 +43,95 @@ function makePng(file, w, h) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
   writeFileSync(file, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]));
+}
+
+/**
+ * A looping "someone talking" WAV for Chrome's fake microphone: 0.9 s of
+ * speech-like sound (voice-pitched harmonics with a syllable rhythm), then
+ * 2.1 s of near silence. 48 kHz mono 16-bit.
+ */
+function makeSpeechWav(file) {
+  const rate = 48000, total = rate * 3, voiced = rate * 0.9;
+  const pcm = Buffer.alloc(total * 2);
+  let seed = 7;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff - 0.5; };
+  for (let i = 0; i < total; i++) {
+    let v = rnd() * 0.002; // room noise
+    if (i < voiced) {
+      const t = i / rate;
+      const f0 = 130 + 25 * Math.sin(2 * Math.PI * 2.5 * t);
+      const syll = 0.55 + 0.45 * Math.sin(2 * Math.PI * 5 * t);
+      const edge = Math.min(1, i / 1200, (voiced - i) / 1200);
+      let h = 0;
+      for (let k = 1; k <= 10; k++) h += Math.sin(2 * Math.PI * f0 * k * t) / k;
+      v += 0.22 * h * syll * edge + rnd() * 0.04 * syll * edge;
+    }
+    pcm.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(v * 32767))), i * 2);
+  }
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0); head.writeUInt32LE(36 + pcm.length, 4); head.write("WAVE", 8); head.write("fmt ", 12);
+  head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22); head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate * 2, 28); head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34); head.write("data", 36);
+  head.writeUInt32LE(pcm.length, 40);
+  writeFileSync(file, Buffer.concat([head, pcm]));
+}
+
+/** The detector, resampler and WAV writer, checked directly (no browser). */
+async function unitTests() {
+  globalThis.Audio = class { setAttribute() {} }; // js/audio.js builds one <audio> when it loads
+  const L = await import(pathToFileURL(path.join(ROOT, "js", "listen.js")).href);
+  const noise = (n, level) => Float32Array.from({ length: n }, () => (Math.random() - 0.5) * 2 * level);
+  const tone = (n, level) => Float32Array.from({ length: n }, (_, i) => level * Math.sin(2 * Math.PI * 220 * i / 16000) + (Math.random() - 0.5) * 0.004);
+  const feed = (d, samples) => { let st = "quiet"; for (let i = 0; i < samples.length; i += 683) st = d.push(samples.subarray(i, i + 683)); return st; };
+
+  for (const rate of [48000, 44100, 16000]) {
+    const r = L.createResampler(rate);
+    let out = 0;
+    for (let i = 0; i < 50; i++) out += r(new Float32Array(2048)).length; // 2048-sample chunks, like the worklet
+    const want = Math.round(50 * 2048 * 16000 / rate);
+    check(`unit: resampler ${rate} -> 16000 keeps the right length`, Math.abs(out - want) <= 2, `${out} vs ${want}`);
+  }
+  {
+    const r = L.createResampler(48000);
+    const sine = Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(2 * Math.PI * 300 * i / 48000));
+    const out = r(sine);
+    let peak = 0; for (const v of out) peak = Math.max(peak, Math.abs(v));
+    let crossings = 0; for (let i = 1; i < out.length; i++) if ((out[i - 1] < 0) !== (out[i] < 0)) crossings++;
+    check("unit: resampler keeps a 300 Hz tone a 300 Hz tone", peak > 0.45 && Math.abs(crossings - 600) <= 2, `peak ${peak.toFixed(2)}, crossings ${crossings}`);
+  }
+  let d = L.createDetector();
+  check("unit: 6 s of room noise is not speech", feed(d, noise(16000 * 6, 0.003)) === "quiet" && !d.speaking && d.take().length === 0);
+  d = L.createDetector();
+  feed(d, noise(16000, 0.003));
+  check("unit: a 60 ms click is not speech", feed(d, tone(960, 0.3)) === "quiet" && feed(d, noise(16000, 0.003)) === "quiet");
+  d = L.createDetector();
+  feed(d, noise(16000, 0.003));
+  const st1 = feed(d, tone(16000, 0.2));
+  check("unit: speech start is detected", st1 === "speech" && d.speaking);
+  const st2 = feed(d, noise(8000, 0.003));
+  check("unit: 0.5 s of quiet does not end it", st2 === "speech");
+  const st3 = feed(d, noise(8000, 0.003));
+  const pcm = d.take();
+  check("unit: ~0.9 s of quiet ends it", st3 === "speech-end" && d.done);
+  check("unit: the clip is the speech plus lead-in and tail (about 2.2 s)", pcm instanceof Int16Array && pcm.length > 16000 * 1.9 && pcm.length < 16000 * 2.5, (pcm.length / 16000).toFixed(2) + " s");
+  d = L.createDetector();
+  feed(d, noise(8000, 0.003));
+  const st4 = feed(d, tone(16000 * 12, 0.2));
+  check("unit: non-stop sound is cut at 10 s", st4 === "speech-end" && d.take().length === 160000);
+  d = L.createDetector();
+  feed(d, noise(16000 * 3, 0.02)); // a noisy room
+  check("unit: the threshold follows the noise floor (steady loud-ish noise is not speech)", !d.speaking && d.floor > 0.008, "floor " + d.floor.toFixed(4));
+
+  const wav = L.wavBytes(Int16Array.from([0, 1000, -1000, 32767, -32768]));
+  const dv = new DataView(wav.buffer);
+  const tag = (o) => String.fromCharCode(wav[o], wav[o + 1], wav[o + 2], wav[o + 3]);
+  check("unit: WAV has a plain 44-byte header, 16 kHz mono 16-bit",
+    wav.length === 54 && tag(0) === "RIFF" && tag(8) === "WAVE" && tag(12) === "fmt " && tag(36) === "data" &&
+    dv.getUint32(4, true) === 46 && dv.getUint16(20, true) === 1 && dv.getUint16(22, true) === 1 && dv.getUint32(24, true) === 16000 &&
+    dv.getUint32(28, true) === 32000 && dv.getUint16(32, true) === 2 && dv.getUint16(34, true) === 16 && dv.getUint32(40, true) === 10 &&
+    dv.getInt16(46, true) === 1000 && dv.getInt16(52, true) === -32768);
+  check("unit: base64 round-trips", Buffer.from(L.base64(wav), "base64").equals(Buffer.from(wav)));
+  check("unit: 10 s of audio stays under the server's 1.6 MB base64 limit", L.wavBase64(new Int16Array(160000)).length < 1600000);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -134,6 +223,187 @@ class Page {
   async close() { try { this.ws.close(); await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${this.id}`); } catch (e) { /* ignore */ } }
 }
 
+const queueListen = (replies) => mock("/_debug/listen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ replies }) });
+const listens = async () => (await mock("/_debug/state")).listens;
+const lastOf = async (type, pred = () => true) => (await events(type)).filter(pred).pop();
+
+async function openMenu(page) {
+  await page.hold("#profile", 2300);
+  return page.wait(`!!document.querySelector('.sheet #menu-listen')`);
+}
+
+/** Listening (conversation mode), with Chrome's fake microphone playing a speech-like clip on a loop. */
+async function listeningTests() {
+  await adminPost("/api/settings", { wait_seconds: 5, quiet_end_seconds: 4 });
+  let page = await Page.open(`${APP}?api=${API}#pair=device-token`);
+  await page.wait(`document.querySelectorAll('#grid .card').length >= 9`, 10000);
+  check("listen: off by default, no pill, no microphone", await page.js(`window.__tb.state.listening === false && !document.getElementById('listen-pill') && !window.__tb.micInfo().ready`));
+
+  // refused
+  await page.js(`navigator.mediaDevices.__real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('no', 'NotAllowedError')); true`);
+  await openMenu(page);
+  await page.click("#menu-listen");
+  check("listen: microphone refused -> switched back off and said plainly", !!(await page.wait(`!document.getElementById('toast').hidden && document.getElementById('toast').textContent.includes('not allowed') && window.__tb.state.listening === false && !document.getElementById('listen-pill')`, 5000)));
+  await page.js(`navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('no', 'NotFoundError')); true`);
+  await openMenu(page);
+  await page.click("#menu-listen");
+  check("listen: no microphone -> switched back off and said plainly", !!(await page.wait(`document.getElementById('toast').textContent.includes('No microphone') && window.__tb.state.listening === false`, 5000)));
+  await page.js(`navigator.mediaDevices.getUserMedia = navigator.mediaDevices.__real; true`);
+
+  // on
+  await openMenu(page);
+  await page.click("#menu-listen");
+  check("listen: switch on -> microphone open, 'Listening on' pill showing", !!(await page.wait(`window.__tb.state.listening === true && window.__tb.micInfo().ready && document.getElementById('listen-pill')?.textContent === 'Listening on'`, 8000)));
+  const info = await page.js(`window.__tb.micInfo()`);
+  check("listen: capture uses the AudioWorklet path", info.how === "worklet", JSON.stringify(info));
+  check("listen: nothing is fed to the recorder outside a waiting window", info.feeding === false);
+  await page.shot("20-listening-on");
+
+  // yes/no question naming a button
+  const n0 = (await listens()).length;
+  await queueListen([{ kind: "yesno", buttons: ["b_chips"] }]);
+  await page.js(`window.__tb.state.lastSpoke = null`);
+  await page.click('#grid [data-id="b_hungry"]');
+  check("listen: not recording while the phone is still speaking", await page.js(`window.__tb.micInfo().feeding === false && window.__tb.state.wait && window.__tb.state.wait.listening === false`));
+  check("listen: after it finishes speaking the bar says it is listening", !!(await page.wait(`document.getElementById('wait-sub')?.textContent === 'Listening for an answer' && window.__tb.micInfo().feeding === true && !!window.__tb.state.lastSpoke`, 6000)));
+  await page.shot("21-listening-bar");
+  check("heard yesno: full-screen Yes / No with the named button's photo", !!(await page.wait(`!!document.querySelector('#question.heard #question-yes') && !!document.querySelector('#question-no') && !!document.querySelector('#question-back') && document.querySelector('#question-about .q-label')?.textContent === 'Chips' && !!document.querySelector('#question-about img')`, 12000)));
+  await page.shot("22-heard-yesno");
+  const rec = (await listens())[n0];
+  const tap = await until(() => lastOf("tap", (e) => e.button_id === "b_hungry"), 6000);
+  check("listen: upload was a valid 16 kHz mono 16-bit WAV within the length limit", !!rec && rec.valid === true && rec.rate === 16000 && rec.channels === 1 && rec.bits === 16 && rec.seconds > 0.4 && rec.seconds <= 12, JSON.stringify(rec));
+  check("listen: the clip really contains the sound (not silence)", !!rec && rec.peak > 1500, "peak " + (rec && rec.peak));
+  check("listen: upload carried the spoken button_id and the conv_id", !!rec && !!tap && rec.button_id === "b_hungry" && rec.conv_id === tap.conv_id);
+  check("events: heard logged with kind, conv_id, button_id (and no words)", !!(await until(async () => { const e = await lastOf("heard"); return e && e.kind === "yesno" && e.button_id === "b_hungry" && e.conv_id === tap.conv_id && !("text" in e); }, 6000)));
+  check("events: wait_end is 'answered'", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_hungry"); return e && e.outcome === "answered" && e.conv_id === tap.conv_id; }, 6000)));
+  check("heard: the waited button is unlocked and the recorder is idle again", await page.js(`window.__tb.state.wait === null && !document.querySelector('#content .locked') && window.__tb.micInfo().feeding === false`));
+  check("device: no 'Heard:' text bubble on a device phone", await page.js(`!document.getElementById('heard')`));
+
+  // he answers Yes -> it listens again -> "chips or cookies?"
+  await queueListen([{ kind: "choice", buttons: ["b_chips", "b_cookies"] }]);
+  await page.click("#question-yes");
+  check("yes on the big screen: says Yes and goes back to the board", !!(await page.wait(`document.getElementById('screen').hidden && document.querySelector('.now-words')?.textContent === 'Yes'`, 4000)));
+  check("yes also opens a listening window (nothing locked)", !!(await page.wait(`window.__tb.state.wait && window.__tb.state.wait.listening === true && window.__tb.state.wait.lockId === null && !document.querySelector('#content .locked')`, 6000)));
+  check("heard choice: only the named buttons, large, with the Yes / No bar", !!(await page.wait(`[...document.querySelectorAll('#choice .card')].map(c => c.dataset.id).join() === 'b_chips,b_cookies' && !document.getElementById('grid') && document.getElementById('screen').hidden && document.getElementById('yes').offsetHeight > 40 && document.querySelector('#top .title').textContent === 'Which one?' && !!document.getElementById('back')`, 12000)));
+  await page.shot("23-heard-choice");
+  check("events: wait_end for the Yes window is 'answered'", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "yes"); return e && e.outcome === "answered"; }, 6000)));
+  check("listen: after Yes the upload still names the last real button", (await listens()).pop().button_id === "b_hungry");
+
+  // he picks one -> someone just answers
+  await queueListen([{ kind: "reply" }]);
+  await page.click('#choice [data-id="b_chips"]');
+  check("choice: picking one says it", !!(await page.wait(`document.querySelector('.now-words')?.textContent === 'I want chips'`, 4000)));
+  check("heard reply: nothing changes on screen, no 'Say it again' offer", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_chips"); return e && e.outcome === "answered"; }, 14000)) && await page.js(`document.getElementById('screen').hidden && !!document.getElementById('choice') && !document.querySelector('#say-again.offer') && window.__tb.state.wait === null`));
+  check("conversation stayed open while listening (quiet gap is shorter than the wait)", (await events("conv_end")).filter((e) => e.conv_id === tap.conv_id).length === 0 && await page.js(`!!window.__tb.state.conv`));
+
+  // who -> people tab; open -> named tab
+  await queueListen([{ kind: "who", tab: "people" }]);
+  await page.click("#yes");
+  check("heard who: shows the People tab", !!(await page.wait(`document.querySelector('#top .title')?.textContent === 'People' && !document.getElementById('choice')`, 14000)));
+  await queueListen([{ kind: "open", tab: "food" }]);
+  await page.click("#no");
+  check("heard open: shows the tab the server named", !!(await page.wait(`document.querySelector('#top .title')?.textContent === 'Food' && document.getElementById('yes').offsetHeight > 40`, 14000)));
+  await queueListen([{ kind: "open", tab: "" }]);
+  await page.click("#yes");
+  check("heard open with no tab: stays where it is", !!(await until(async () => (await listens()).pop().answered === "open" && (await lastOf("heard")).kind === "open", 14000)) && await page.js(`document.querySelector('#top .title')?.textContent === 'Food'`));
+
+  await page.click('#tabs [data-tab="food"]'); // chosen by hand now, so it will not jump home when things go quiet
+
+  // nothing understood -> unanswered + say it again
+  await queueListen([{ kind: "none" }, { kind: "none" }, { kind: "none" }, { kind: "none" }]);
+  const heardBefore = (await events("heard")).length;
+  await page.click('#grid [data-id="b_lunch"]');
+  check("nothing heard: wait_end is 'unanswered'", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_lunch"); return e && e.outcome === "unanswered"; }, 16000)));
+  check("nothing heard: 'Say it again' is offered, no heard event", await page.js(`!!document.querySelector('#say-again.offer')`) && (await events("heard")).length === heardBefore);
+
+  // server error and slow server -> today's behaviour
+  await queueListen([{ kind: "fail" }]);
+  await page.click('#grid [data-id="b_dinner"]');
+  check("listen call fails: falls back to outcome 'unknown' and offers 'Say it again'", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_dinner"); return e && e.outcome === "unknown"; }, 16000)) && !!(await page.wait(`!!document.querySelector('#say-again.offer') && window.__tb.state.wait === null`, 3000)));
+  await queueListen([{ kind: "slow" }]);
+  await page.click('#grid [data-id="b_nuts"]');
+  const t0 = Date.now();
+  check("listen call slower than 8 s: gives up, outcome 'unknown'", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_nuts"); return e && e.outcome === "unknown"; }, 22000)), `after ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  await sleep(2500); // let the slow mock reply drain
+
+  // offline -> plain waiting, no capture
+  await queueListen([]);
+  await page.click('#tabs [data-tab="home"]');
+  await page.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+  await page.wait(`navigator.onLine === false`, 3000);
+  const nOff = (await listens()).length;
+  await page.click('#grid [data-id="b_shower"]');
+  check("offline: plain waiting bar, microphone not used", !!(await page.wait(`document.getElementById('wait-sub')?.textContent === 'Waiting for an answer' && window.__tb.micInfo().feeding === false`, 6000)));
+  await page.wait(`window.__tb.state.wait === null`, 9000);
+  await page.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  check("offline: outcome 'unknown', nothing uploaded", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_shower"); return e && e.outcome === "unknown"; }, 12000)) && (await listens()).length === nOff);
+
+  // yes/no with no button named, and the automatic return
+  await queueListen([{ kind: "yesno", buttons: [] }]);
+  await page.click('#grid [data-id="b_tired"]');
+  check("heard yesno with no button named: big Yes / No without a photo", !!(await page.wait(`!!document.querySelector('#question.heard #question-yes') && !document.getElementById('question-about')`, 14000)));
+  const shown = Date.now();
+  check("big Yes / No goes back by itself after about 12 s", !!(await page.wait(`document.getElementById('screen').hidden`, 16000)) && Date.now() - shown > 10500, `${((Date.now() - shown) / 1000).toFixed(1)} s`);
+
+  // interrupting: another button during the listening window cancels it
+  await queueListen([]);
+  const nInt = (await listens()).length;
+  await page.click('#grid [data-id="b_help"]');
+  await page.wait(`window.__tb.state.wait && window.__tb.state.wait.listening === true`, 6000);
+  await page.click('#grid [data-id="b_bathroom"]');
+  check("tapping another button mid-listen: the old window is dropped while the phone speaks", await page.js(`window.__tb.state.wait.buttonId === 'b_bathroom' && window.__tb.state.wait.listening === false && window.__tb.micInfo().feeding === false`));
+  await page.wait(`window.__tb.state.wait === null`, 16000);
+  check("device problems (listening): no console errors or exceptions", page.problems.length === 0, page.problems.join(" | "));
+
+  // remembered across a restart
+  await page.reload();
+  check("listen: the switch is remembered after a restart (pill shows)", !!(await page.wait(`window.__tb && window.__tb.state.listening === true && !!document.getElementById('listen-pill')`, 10000)));
+  check("listen: microphone is not opened before the first touch", await page.js(`window.__tb.micInfo().ready === false`));
+  await page.hold("#profile", 60);
+  check("listen: microphone re-opens at the first touch", !!(await page.wait(`window.__tb.micInfo().ready === true`, 6000)));
+
+  // off
+  await openMenu(page);
+  check("listen: menu shows it is on", await page.js(`document.getElementById('menu-listen').getAttribute('aria-pressed') === 'true'`));
+  await page.click("#menu-listen");
+  check("listen: switch off -> pill gone, microphone released", !!(await page.wait(`window.__tb.state.listening === false && !document.getElementById('listen-pill') && window.__tb.micInfo().ready === false`, 5000)));
+  const nOffSwitch = (await listens()).length;
+  await page.click('#grid [data-id="b_water"]');
+  check("listening off: plain waiting, outcome 'unknown', nothing uploaded", !!(await until(async () => { const e = await lastOf("wait_end", (x) => x.button_id === "b_water"); return e && e.outcome === "unknown"; }, 14000)) && (await listens()).length === nOffSwitch);
+  await page.click("#yes");
+  await sleep(600);
+  check("listening off: Yes opens no waiting window", await page.js(`window.__tb.state.wait === null`));
+  await page.close();
+
+  // ---- admin runs the same flow, sees the words briefly, logs nothing
+  page = await Page.open(`${APP}?api=${API}#pair=admin-token`);
+  await page.wait(`window.__tb && window.__tb.state.role === 'admin' && document.querySelectorAll('#grid .card').length >= 9`, 10000);
+  await openMenu(page);
+  await page.click("#menu-listen");
+  check("admin: listening switches on, compact pill beside Edit / His week", !!(await page.wait(`window.__tb.micInfo().ready && !!document.querySelector('#listen-pill.compact') && !!document.getElementById('edit-toggle')`, 8000)));
+  check("admin: header still fits the screen", await page.js(`document.getElementById('top').scrollWidth <= document.getElementById('top').clientWidth + 1`));
+  const evBefore = (await events()).filter((e) => ["heard", "wait_end", "tap"].includes(e.type)).length;
+  await queueListen([{ kind: "yesno", buttons: ["b_chips"], text: "Do you want chips?" }]);
+  await page.click('#grid [data-id="b_hungry"]');
+  check("admin: the whole flow runs (big Yes / No with the photo)", !!(await page.wait(`!!document.querySelector('#question.heard #question-yes') && document.querySelector('#question-about .q-label')?.textContent === 'Chips'`, 14000)));
+  check("admin: 'Heard: …' bubble shows what the server heard", await page.js(`!document.getElementById('heard').hidden && document.getElementById('heard').textContent.includes('Do you want chips?')`));
+  await page.shot("24-admin-heard");
+  check("admin: the upload used the admin token", (await listens()).pop().role === "admin");
+  check("admin: the bubble goes away after a few seconds", !!(await page.wait(`document.getElementById('heard').hidden && document.getElementById('heard').textContent === ''`, 9000)));
+  await page.click("#question-back");
+  await sleep(2500);
+  check("admin: no usage events (heard / wait_end / tap) are logged from the admin phone", (await events()).filter((e) => ["heard", "wait_end", "tap"].includes(e.type)).length === evBefore);
+  const stored = await page.js(`new Promise((ok) => { const r = indexedDB.open('talk-buttons'); r.onsuccess = () => { const db = r.result; const out = []; const tx = db.transaction(['kv', 'events', 'practice']); for (const n of ['kv', 'events', 'practice']) { const q = tx.objectStore(n).getAll(); q.onsuccess = () => out.push(JSON.stringify(q.result)); } tx.oncomplete = () => ok(out.join('') + JSON.stringify(Object.entries(localStorage)) + JSON.stringify(Object.entries(sessionStorage))); }; })`);
+  const serverEvents = JSON.stringify(await events());
+  check("privacy: the heard words are not in the phone's storage or in any event", !stored.includes("Do you want chips") && !serverEvents.includes("Do you want chips") && !stored.includes("UklGR") && !serverEvents.includes("wav_b64"));
+  check("privacy: the mock kept no audio either (only facts about each upload)", !JSON.stringify(await listens()).includes("UklGR"));
+  check("admin problems (listening): no console errors or exceptions", page.problems.length === 0, page.problems.join(" | "));
+  await openMenu(page);
+  await page.click("#menu-listen");
+  await page.wait(`window.__tb.state.listening === false`, 5000);
+  await page.close();
+}
+
 function start(cmd, args, opts = {}) {
   const p = spawn(cmd, args, { stdio: "ignore", ...opts });
   procs.push(p);
@@ -149,8 +419,14 @@ async function main() {
   const site = path.join(profile, "site");
   cpSync(ROOT, site, { recursive: true, filter: (src) => !/[\/](tools|\.git|node_modules)([\/]|$)/.test(src) });
   start(PY, ["-m", "http.server", String(WEB_PORT), "--bind", "127.0.0.1", "--directory", site]);
+  // A fake microphone that "hears" a looping speech-like clip, and no permission pop-up.
+  const micFile = path.join(profile, "fake-mic.wav");
+  makeSpeechWav(micFile);
   start(CHROME, ["--headless=new", `--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${profile}`,
+    "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", `--use-file-for-fake-audio-capture=${micFile}`,
     "--autoplay-policy=no-user-gesture-required", "--no-first-run", "--no-default-browser-check", "--mute-audio", "about:blank"]);
+
+  await unitTests();
 
   check("mock server is up", !!(await until(() => mock("/_debug/state").then((s) => s.board.version), 10000)));
   check("static server is up", !!(await until(() => fetch(APP + "index.html").then((r) => r.ok), 10000)));
@@ -449,6 +725,8 @@ async function main() {
   await page.reload();
   check("pairing: a bad token lands on the not-set-up screen", !!(await page.wait(`document.getElementById('setup-msg')?.textContent.includes('did not work')`, 10000)));
   await page.close();
+
+  await listeningTests();
 
   try { rmSync(profile, { recursive: true, force: true }); } catch (e) { /* browser may still hold it */ }
 }

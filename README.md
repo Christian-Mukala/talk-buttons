@@ -10,7 +10,7 @@ separate project; the two meet at the API contract (v1).
 
 - No build step, no framework, no CDN, no external fonts. Plain ES modules.
 - Installable PWA, works with no signal once it has loaded a board.
-- No microphone or listening code in this version.
+- Listening (conversation mode) is optional and off until a helper switches it on.
 
 ## Files
 
@@ -27,6 +27,7 @@ separate project; the two meet at the API contract (v1).
 | `js/media.js` | Offline copies of photos and audio (Cache API, handed out as `blob:` URLs) |
 | `js/audio.js` | One shared `<audio>` element, unlock on first touch, built-in-voice fallback |
 | `js/events.js` | Event queue: write to IndexedDB first, send in batches of 50 |
+| `js/listen.js` | Listening: microphone, voice detector, 16 kHz WAV for `/api/listen` |
 | `js/board.js` | Board load/refresh: download new media first, then swap |
 | `js/practice.js` | "Find it" practice and its learning rules |
 | `js/admin.js` | Button editor and the "His week" page (numbers, notes, voice, timing, pairing links) |
@@ -68,7 +69,8 @@ SHOTS=shots node tools/smoke_test.mjs       # also saves screenshots
 It starts the mock server, a static server (on a temporary copy of the app) and
 a headless browser at phone size, then drives the real app: pairing, board
 load, taps and the event log, waiting bar, conversations, body figure, Teach
-mode, practice, offline use and re-sync, error reporting, the admin editor
+mode, practice, offline use and re-sync, error reporting, listening (with
+Chrome's fake microphone playing a generated speech-like clip), the admin editor
 (including a photo upload), stats, notes, voice, pairing links and the app
 updating itself. Syntax only: `node --check app.js` (and each file in `js/`).
 
@@ -135,10 +137,56 @@ first, open the app, paste.
 - "For you" row on Home: `GET /api/for-you`, the entry for the current hour.
   Hidden when empty.
 
+### Listening (conversation mode)
+Off by default. A helper switches it on in the helper options; the phone asks
+for the microphone once, from that tap, and the choice is remembered. A
+"Listening on" pill shows in the header the whole time it is on. If the
+microphone is refused or missing it switches itself back off and says so.
+
+- The microphone stream is opened once and kept, so there is no second
+  permission prompt. It is connected to the recorder **only during the waiting
+  bar**, and only after the phone has completely finished speaking, plus a
+  300 ms pause. Nothing is captured while the app's own audio or the built-in
+  voice is playing.
+- `js/listen.js` reads the mic through an AudioWorklet (ScriptProcessor as a
+  fallback), downsamples to 16 kHz mono and runs an energy detector: speech
+  starts when the level stays clearly above the measured noise floor for about
+  150 ms, ends after about 900 ms of quiet, hard cap 10 s. The constants are at
+  the top of the file.
+- No speech by the end of the bar: nothing is uploaded, `wait_end` is
+  `unanswered`, and "Say it again" is offered.
+- Speech: a 44-byte-header 16-bit WAV is built in memory, sent as
+  `POST /api/listen {wav_b64, button_id, conv_id}` (8 s limit) and dropped. The
+  audio and the words are never stored or logged by the app.
+- The reply decides what he sees. Every question gives him Yes / No:
+  - `yesno`: Yes and No fill the screen, with the photo of the button that was
+    named if there is one, and "Back to buttons". Goes back by itself after
+    12 s.
+  - `choice`: only the named buttons, large, with the Yes / No bar under them.
+  - `who`: the People tab (or the tab the server names). `open`: the named tab,
+    or stay put. `reply`: nothing changes.
+  - Any of these logs a `heard` event (`kind`, `conv_id`, `button_id`) and
+    `wait_end` with outcome `answered`, and unlocks the button.
+  - `none` (only noise): keeps listening for the rest of the bar.
+- After he taps Yes, No or a button in answer, the phone speaks and listens
+  again. Yes and No get their own listening window when Listening is on
+  (nothing is locked); their `wait_end` uses `button_id` `"yes"` / `"no"`, and
+  the upload carries the last real button he spoke.
+- While the phone is listening the conversation's quiet timer does not end the
+  conversation; the countdown starts again when the window closes.
+- Offline, a failed call or one slower than 8 s: it behaves as if Listening
+  were off (`wait_end` outcome `unknown`).
+- Admin phones run the same flow (their usage events are still not logged).
+  When the reply has `text` (admin tokens only) it is shown for 6 s as a
+  "Heard: …" bubble and then discarded.
+- iPhone: while Listening is on the app sets `navigator.audioSession.type` to
+  `"play-and-record"` (and back to `"playback"` when off), where that exists.
+
 ### Helper options (hold the top-left title for 2 seconds)
 For the people around him, kept out of his way:
 - **Teach mode**: taps are logged with `mode: "modeled"`. A banner shows while
   it is on; it turns itself off after 10 minutes.
+- **Listening**: on / off (above).
 - **Find it**: practice (below).
 - **Big Yes / No**: fills the screen with Yes and No.
 - Check for new buttons; app version; how many events are waiting to send.
@@ -187,6 +235,8 @@ board does not count as the learner's use or fire urgent pings. Change
 
 ## What the server must do for this app
 - Accept `X-TB-Token` on `/api/*` (the app never sends `Authorization`).
+- `POST /api/listen` must be allowed by CORS like the other `/api/*` calls and
+  accept a JSON body of up to about 450 KB (10 s of audio as base64).
 - CORS for the app's origin on `/api/*` **and on `/media/*` and `/audio/*`**
   (the app fetches media with CORS to keep offline copies), allowing the
   `X-TB-Token` and `Content-Type` request headers and `GET, POST, DELETE`.
@@ -199,3 +249,21 @@ Real `<button>` elements with `aria-label`s (the full phrase), 44 px minimum
 touch targets, no text selection, callouts, double-tap or pinch zoom, no
 pull-to-refresh, safe-area insets, standalone display, 16 px form fields (so
 iOS does not zoom when typing).
+
+## Known gaps
+- **Listening has only been run in desktop Chrome with a fake microphone** and
+  against the mock server. Not yet checked on a real phone: how well the voice
+  detector's thresholds suit a real room and real voices, Android Chrome's
+  behaviour when the app goes to the background and comes back, and everything
+  about iPhone (permission prompt inside a Home Screen app, whether sound stays
+  on the loudspeaker with the mic open, `audioSession`).
+- The voice detector is energy-based. Loud steady noise (TV, traffic) can look
+  like speech; the server then answers "nothing heard" and the app carries on.
+- The phone's own voice is kept out by not recording while it speaks plus a
+  300 ms pause. Other apps' sound from the same phone is not filtered.
+- The mock's audio is WAV beeps behind `.mp3` names; real MP3 playback and the
+  real text-to-speech are not exercised by the tests.
+- "Find <label>" in practice uses the phone's built-in voice.
+- No pictogram search, and tabs cannot be edited from the app (no endpoint).
+- If you add or rename a file, the `SHELL` list in `sw.js` must be updated by
+  hand.

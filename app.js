@@ -7,6 +7,7 @@ import { mediaUrl, abs } from "./js/media.js";
 import { setupAudio, speak, stopSpeaking, isSpeaking } from "./js/audio.js";
 import { logEvent, flushEvents, startEventLoop, queueLength } from "./js/events.js";
 import { store, loadCachedBoard, refreshBoard } from "./js/board.js";
+import { startMic, stopMic, micReady, micInfo, capture, wavBase64 } from "./js/listen.js";
 import { openPractice } from "./js/practice.js";
 import { openEditor, openStats } from "./js/admin.js";
 
@@ -14,9 +15,13 @@ const REFRESH_MS = 5 * 60 * 1000;
 const TEACH_MS = 10 * 60 * 1000;
 const PROFILE_HOLD_MS = 2000;
 const NOW_HOLD_MS = 600;
+const LISTEN_SETTLE_MS = 300;   // ignore the mic this long after the phone stops speaking
+const LISTEN_TIMEOUT_MS = 8000; // give up on /api/listen after this
+const HEARD_YESNO_MS = 12000;   // the big Yes / No goes back by itself after this
+const HEARD_BUBBLE_MS = 6000;
 // Events that describe the learner's own use. Not logged from an admin phone
 // unless ADMIN_LOGS_USAGE is switched on in config.js.
-const USAGE_EVENTS = new Set(["tap", "yes", "no", "repeat", "wait_end", "say_again", "tab_open", "practice", "conv_end"]);
+const USAGE_EVENTS = new Set(["tap", "yes", "no", "repeat", "wait_end", "say_again", "tab_open", "practice", "conv_end", "heard"]);
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -34,7 +39,10 @@ const S = {
   stack: [],           // tabs to go Back to
   autoOpened: false,   // current tab was opened by a button's `opens`
   now: null,           // what the "now saying" bar shows
-  wait: null,          // {buttonId, convId, timer, seq} while a button is locked
+  wait: null,          // the waiting window after something was said (see sayButton)
+  listening: false,    // the Listening switch (helper menu); remembered
+  choice: null,        // button ids to show alone after an "X or Y?" question
+  lastButtonId: "",    // the last real button he spoke (context for /api/listen)
   offerAgain: false,
   conv: null,          // {id, turns, timer}
   teachUntil: 0,
@@ -45,7 +53,6 @@ const S = {
   lastTouch: Date.now(),
   hour: new Date().getHours()
 };
-let waitSeq = 0;
 
 // ---------------------------------------------------------------- helpers
 
@@ -103,6 +110,12 @@ function photo(b, cls = "") {
 
 function openScreen(name, node, onClose) {
   closeScreen();
+  // Listening only makes sense while the board (or the big words) is showing.
+  if (name !== "bigwords" && S.wait && S.wait.listening) {
+    endWait();
+    renderNow();
+    markButtons();
+  }
   S.screenName = name;
   S.screenClose = onClose || null;
   clear(el.screen).append(node);
@@ -141,8 +154,18 @@ function bumpConversation(countTurn) {
   }
   if (countTurn) S.conv.turns++;
   clearTimeout(S.conv.timer);
-  S.conv.timer = setTimeout(endConversation, secs(settings().quiet_end_seconds, 15) * 1000);
+  S.conv.timer = setTimeout(quietTimeout, secs(settings().quiet_end_seconds, 15) * 1000);
   return S.conv;
+}
+
+function quietTimeout() {
+  // While the phone is listening, or showing the big Yes / No for a question
+  // it just heard, the conversation is still going.
+  if ((S.wait && S.wait.listening) || S.screenName === "question") {
+    if (S.conv) bumpConversation(false);
+    return;
+  }
+  endConversation();
 }
 
 function endConversation() {
@@ -152,18 +175,179 @@ function endConversation() {
   S.conv = null;
   log("conv_end", { conv_id: conv.id, turns: conv.turns });
   S.offerAgain = false;
+  const hadChoice = !!S.choice;
+  S.choice = null;
   // A follow-up screen that a button opened goes back to the start once things go quiet.
   if (S.autoOpened && !S.screenName && !S.edit) goHome();
+  else if (hadChoice) renderAll();
   renderNow();
 }
 
-/** Close the current waiting window (it always ends as "unknown" in v1: no microphone). */
-function endWait() {
+/**
+ * Close the current waiting window and log how it ended:
+ *   answered    listening heard someone
+ *   unanswered  listening was on and heard nothing
+ *   unknown     listening was off, or the listen call failed
+ */
+function endWait(outcome) {
   const w = S.wait;
   if (!w) return;
   clearTimeout(w.timer);
+  if (w.cap) w.cap.abort();
   S.wait = null;
-  log("wait_end", { button_id: w.buttonId, conv_id: w.convId, outcome: "unknown" });
+  log("wait_end", { button_id: w.buttonId, conv_id: w.convId, outcome: outcome || (w.listening ? "unanswered" : "unknown") });
+}
+
+/** The waiting window ran its course (as opposed to him moving on to something else). */
+function finishWait(w, outcome) {
+  if (S.wait !== w) return;
+  endWait(outcome);
+  S.offerAgain = w.offer && outcome !== "answered";
+  if (S.conv) bumpConversation(false); // the quiet countdown starts from here
+  renderNow();
+  markButtons();
+}
+
+/** Start the waiting bar. Called once the phone has completely finished speaking. */
+function startWait(w) {
+  const ms = secs(settings().wait_seconds, 10) * 1000;
+  w.counting = true;
+  w.ms = ms;
+  if (S.listening && micReady() && navigator.onLine !== false && !S.edit) {
+    w.listening = true;
+    listenFor(w, ms);
+  } else {
+    w.timer = setTimeout(() => finishWait(w, "unknown"), ms);
+  }
+  renderNow();
+}
+
+/** Listen during the waiting window, send any speech to the server, act on the answer. */
+async function listenFor(w, ms) {
+  const deadline = performance.now() + ms;
+  for (;;) {
+    w.cap = capture({ windowMs: deadline - performance.now(), settleMs: LISTEN_SETTLE_MS, isBusy: isSpeaking });
+    const got = await w.cap.result;
+    if (S.wait !== w || got.status === "aborted") return; // he moved on
+    if (got.status === "error") return finishWait(w, "unknown");
+    if (got.status === "silence") return finishWait(w, "unanswered");
+
+    w.thinking = true;
+    renderNow();
+    let res = null;
+    let failed = false;
+    try {
+      // The audio exists only in this call: it is never stored or logged.
+      res = await api("/api/listen", {
+        method: "POST",
+        body: { wav_b64: wavBase64(got.pcm), button_id: w.listenButtonId, conv_id: w.convId },
+        timeout: LISTEN_TIMEOUT_MS
+      });
+    } catch (e) {
+      failed = true;
+    }
+    got.pcm = null;
+    if (S.wait !== w) return;
+    w.thinking = false;
+    if (failed) return finishWait(w, "unknown");
+    if (res && res.heard && res.kind && res.kind !== "none") return onHeard(w, res);
+    // Only noise. Keep listening if there is still time on the bar.
+    if (deadline - performance.now() < 1200) return finishWait(w, "unanswered");
+    renderNow();
+  }
+}
+
+/** Someone said something. Every question gets Yes / No. */
+function onHeard(w, res) {
+  const kind = String(res.kind);
+  log("heard", { kind, conv_id: w.convId, button_id: w.buttonId });
+  finishWait(w, "answered");
+  // Admin tokens get the words back, for testing only. Shown briefly, never kept.
+  if (isAdmin() && typeof res.text === "string" && res.text) showHeardBubble(res.text);
+  if (S.edit || (S.screenName && S.screenName !== "bigwords")) return;
+  if (S.screenName === "bigwords") closeScreen();
+
+  const named = (Array.isArray(res.buttons) ? res.buttons : []).map(buttonById).filter(Boolean);
+  if (kind === "yesno") {
+    openBigYesNo({ heard: true, button: named[0] });
+  } else if (kind === "choice") {
+    if (named.length >= 2) showChoice(named);
+    else openBigYesNo({ heard: true, button: named[0] });
+  } else if (kind === "who") {
+    const tab = tabById(res.tab) || tabById("people");
+    if (tab && tab.id !== S.tab) showTab(tab.id, { auto: true });
+  } else if (kind === "open") {
+    if (res.tab && tabById(res.tab) && res.tab !== S.tab) showTab(res.tab, { auto: true });
+  }
+  // "reply": someone answered; nothing changes on screen.
+}
+
+let heardTimer = null;
+function showHeardBubble(text) {
+  let node = document.getElementById("heard");
+  if (!node) {
+    node = h("div", { id: "heard", role: "status", "aria-live": "polite" });
+    document.body.append(node);
+  }
+  node.textContent = "Heard: “" + text.slice(0, 200) + "”";
+  node.hidden = false;
+  clearTimeout(heardTimer);
+  heardTimer = setTimeout(() => { node.hidden = true; node.textContent = ""; }, HEARD_BUBBLE_MS);
+}
+
+/** After an "X or Y?" question: only the named buttons, large. The Yes / No bar stays. */
+function showChoice(buttons) {
+  S.choice = buttons.map((b) => b.id);
+  renderAll();
+  el.content.scrollTop = 0;
+}
+
+function clearChoice() {
+  if (!S.choice) return false;
+  S.choice = null;
+  renderAll();
+  return true;
+}
+
+// ---- the Listening switch
+
+function micProblem(e) {
+  const name = (e && e.name) || "";
+  if (name === "NotAllowedError" || name === "SecurityError") return "The microphone was not allowed, so Listening is off. Allow the microphone for this app in the phone's settings, then switch it on again.";
+  if (name === "NotFoundError" || name === "OverconstrainedError") return "No microphone was found, so Listening is off.";
+  if (name === "NotSupportedError") return "This browser cannot use the microphone here, so Listening is off.";
+  return "The microphone could not be started, so Listening is off.";
+}
+
+/** Must be called from a tap when switching on: the phone asks for the microphone here. */
+async function setListening(on) {
+  if (!on) {
+    S.listening = false;
+    if (S.wait && S.wait.listening) endWait();
+    stopMic();
+    kvSet("listening", false).catch(() => {});
+    if (S.started) { renderTop(); renderNow(); markButtons(); }
+    return true;
+  }
+  try {
+    await startMic();
+  } catch (e) {
+    S.listening = false;
+    stopMic();
+    kvSet("listening", false).catch(() => {});
+    if (S.started) renderTop();
+    toast(micProblem(e), 7000);
+    return false;
+  }
+  S.listening = true;
+  kvSet("listening", true).catch(() => {});
+  if (S.started) renderTop();
+  return true;
+}
+
+/** Listening is remembered as on but the mic is not open (fresh start, or the phone took it back). */
+function reviveMic() {
+  if (S.listening && !micReady()) setListening(true);
 }
 
 function sayButton(b, how) {
@@ -176,26 +360,19 @@ function sayButton(b, how) {
   }
   S.now = { kind: "button", id: b.id, text: b.say || b.label || "", button: b };
   S.offerAgain = false;
-  const seq = ++waitSeq;
-  S.wait = { buttonId: b.id, convId: conv.id, timer: null, seq, counting: false, ms: 0 };
+  S.lastButtonId = b.id;
+  // lockId: the button that is locked while waiting. offer: "Say it again" afterwards.
+  const w = S.wait = {
+    buttonId: b.id, lockId: b.id, listenButtonId: b.id, convId: conv.id, now: S.now,
+    timer: null, cap: null, counting: false, listening: false, thinking: false, ms: 0, offer: true
+  };
   renderNow();
   markButtons();
 
   speak({ audio: b.audio, text: b.say || b.label }).then((spokenHow) => {
     S.lastSpoke = spokenHow; // "audio" | "tts" | "none" | "stopped" (handy when testing)
-    // Start the waiting bar once the phrase has finished.
-    if (!S.wait || S.wait.seq !== seq) return;
-    const ms = secs(settings().wait_seconds, 10) * 1000;
-    S.wait.counting = true;
-    S.wait.ms = ms;
-    S.wait.timer = setTimeout(() => {
-      if (!S.wait || S.wait.seq !== seq) return;
-      endWait();
-      S.offerAgain = true;
-      renderNow();
-      markButtons();
-    }, ms);
-    renderNow();
+    // Start the waiting bar (and the listening) once the phrase has finished.
+    if (S.wait === w) startWait(w);
   });
 
   if (how === "tap" && b.opens && b.opens !== S.tab && tabById(b.opens)) {
@@ -208,7 +385,8 @@ function sayButton(b, how) {
 function tapButton(b) {
   touched();
   if (S.edit) return openEditor(ctx, b);
-  if (S.wait && S.wait.buttonId === b.id) {
+  reviveMic();
+  if (S.wait && S.wait.lockId === b.id) {
     // Locked while waiting: logged, not spoken.
     log("repeat", { button_id: b.id, conv_id: S.wait.convId });
     bumpConversation(false);
@@ -221,15 +399,25 @@ function tapButton(b) {
 function sayYesNo(which) {
   touched();
   if (S.edit) return;
+  reviveMic();
   endWait();
   const conv = bumpConversation(true);
   log(which, { conv_id: conv.id, mode: mode() });
   const word = which === "yes" ? "Yes" : "No";
   S.now = { kind: which, text: word };
   S.offerAgain = false;
+  // With Listening on, Yes and No also open a listening window (nothing is
+  // locked), so a conversation can keep going back and forth.
+  const w = S.listening ? {
+    buttonId: which, lockId: null, listenButtonId: S.lastButtonId, convId: conv.id, now: S.now,
+    timer: null, cap: null, counting: false, listening: false, thinking: false, ms: 0, offer: false
+  } : null;
+  S.wait = w;
   renderNow();
   markButtons();
-  speak({ audio: which === "yes" ? settings().yes_audio : settings().no_audio, text: word });
+  speak({ audio: which === "yes" ? settings().yes_audio : settings().no_audio, text: word }).then(() => {
+    if (w && S.wait === w) startWait(w);
+  });
 }
 
 function sayNowAgain() {
@@ -238,7 +426,7 @@ function sayNowAgain() {
   if (!now) return;
   if (now.kind === "yes" || now.kind === "no") return sayYesNo(now.kind);
   const b = buttonById(now.id) || now.button;
-  if (S.wait && S.wait.buttonId === b.id) {
+  if (S.wait && S.wait.lockId === b.id) {
     log("repeat", { button_id: b.id, conv_id: S.wait.convId });
     bumpConversation(false);
     nudgeLocked(b.id);
@@ -260,6 +448,7 @@ function nudgeLocked(id) {
 function showTab(id, { auto = false, nav = false, back = false } = {}) {
   const tab = tabById(id);
   if (!tab) return;
+  S.choice = null;
   if (nav) S.stack = [];
   else if (!back && S.tab && S.tab !== id) S.stack.push(S.tab);
   const changed = S.tab !== id;
@@ -272,6 +461,7 @@ function showTab(id, { auto = false, nav = false, back = false } = {}) {
 
 function goBack() {
   touched();
+  if (clearChoice()) return;
   let prev = S.stack.pop();
   while (prev && !tabById(prev)) prev = S.stack.pop();
   if (prev) showTab(prev, { back: true });
@@ -328,7 +518,8 @@ function renderTop() {
   clear(el.top);
   const tab = tabById(S.tab);
   if (!tab) return;
-  const canBack = S.stack.length > 0 || !tab.in_nav;
+  const choosing = !!S.choice && !S.edit;
+  const canBack = choosing || S.stack.length > 0 || !tab.in_nav;
   const left = h("div", { class: "top-left" });
   if (canBack) {
     left.append(h("button", { type: "button", class: "round", id: "back", "aria-label": "Back", onclick: goBack }, icon("back", 20, 2.4)));
@@ -337,13 +528,21 @@ function renderTop() {
   const profile = h("button", {
     type: "button", class: "profile", id: "profile",
     "aria-label": `${tab.name}. Hold for 2 seconds for helper options`
-  }, h("span", { class: "avatar" }, icon(tab.icon || "person", 20)), h("span", { class: "title" }, tab.name));
+  }, h("span", { class: "avatar" }, icon(tab.icon || "person", 20)), h("span", { class: "title" }, choosing ? "Which one?" : tab.name));
   onLongPress(profile, PROFILE_HOLD_MS, openMenu);
   left.append(profile);
   el.top.append(left);
 
-  if (isAdmin()) {
+  // Always visible while the microphone may be used.
+  const pill = S.listening ? h("span", {
+    class: "listen-pill" + (isAdmin() ? " compact" : ""), id: "listen-pill", role: "status", "aria-label": "Listening is on"
+  }, icon("mic", 14), h("span", null, "Listening on")) : null;
+
+  if (!isAdmin()) {
+    if (pill) el.top.append(h("div", { class: "top-right" }, pill));
+  } else {
     el.top.append(h("div", { class: "top-right" },
+      pill,
       h("button", {
         type: "button", class: "chip" + (S.edit ? " on" : ""), id: "edit-toggle",
         "aria-pressed": S.edit ? "true" : "false", onclick: () => setEdit(!S.edit)
@@ -404,6 +603,13 @@ function renderContent() {
         h("div", { class: "foryou scroller", id: "foryou" }, picks.map((b) => card(b, "mini")))
       );
     }
+  }
+
+  if (S.choice && !S.edit) {
+    const picks = S.choice.map(buttonById).filter(Boolean);
+    el.content.replaceChildren(h("div", { class: "grid cols2 choice-grid", id: "choice" }, picks.map((b) => card(b, "big"))));
+    markButtons();
+    return;
   }
 
   const buttons = buttonsOf(tab.id);
@@ -505,7 +711,7 @@ function renderBody(tab, buttons) {
 
 /** Dim the locked button and ring the one being said. No re-render, so nothing jumps. */
 function markButtons() {
-  const lockedId = S.wait ? S.wait.buttonId : null;
+  const lockedId = S.wait ? S.wait.lockId : null;
   const nowId = S.now && S.now.kind === "button" ? S.now.id : null;
   for (const node of document.querySelectorAll("#content [data-id]")) {
     const id = node.getAttribute("data-id");
@@ -529,11 +735,11 @@ function renderNow() {
     ));
     return;
   }
-  const waiting = !!S.wait && now.kind === "button" && S.wait.buttonId === now.id;
+  const waiting = !!S.wait && S.wait.now === now;
   let thumb;
   if (now.kind === "yes") thumb = h("span", { class: "now-thumb yes" }, icon("check", 26, 3));
   else if (now.kind === "no") thumb = h("span", { class: "now-thumb no" }, icon("cross", 26, 3));
-  else thumb = photo(buttonById(now.id) || now.button, "now-thumb" + (waiting ? " dim" : ""));
+  else thumb = photo(buttonById(now.id) || now.button, "now-thumb" + (waiting && S.wait.lockId ? " dim" : ""));
 
   const text = h("span", { class: "now-text" }, h("span", { class: "now-words" }, now.text));
   if (waiting) {
@@ -543,8 +749,10 @@ function renderNow() {
       fill.classList.add("run");
     }
     text.append(h("span", { class: "wait-track", "aria-hidden": "true" }, fill),
-      h("span", { class: "now-sub" }, "Waiting for an answer"));
+      h("span", { class: "now-sub", id: "wait-sub" }, !S.wait.listening ? "Waiting for an answer"
+        : (S.wait.thinking ? "Working out what was said…" : "Listening for an answer")));
     el.nowbar.classList.add("waiting");
+    if (S.wait.listening) el.nowbar.classList.add("listening");
   } else {
     text.append(h("span", { class: "now-sub" }, "Now saying · hold for big words"));
   }
@@ -593,14 +801,27 @@ function openBigWords(now) {
   openScreen("bigwords", node);
 }
 
-function openBigYesNo() {
+/**
+ * Yes and No fill the screen. Opened from the helper menu, or by itself when a
+ * question was heard ({heard: true, button?}); then it shows the button that
+ * was named and goes back on its own after a while.
+ */
+function openBigYesNo({ heard = false, button = null } = {}) {
+  let timer = null;
   const answer = (which) => { closeScreen(); sayYesNo(which); };
-  const node = h("div", { class: "question" },
-    h("button", { type: "button", class: "yn yes huge", "aria-label": "Yes", onclick: () => answer("yes") }, icon("check", 120, 2.6), "Yes"),
-    h("button", { type: "button", class: "yn no huge", "aria-label": "No", onclick: () => answer("no") }, icon("cross", 110, 2.6), "No"),
-    h("button", { type: "button", class: "backpill", onclick: closeScreen }, icon("grid", 18), "Back to buttons")
+  const fill = h("span", { class: "q-fill" });
+  fill.style.animationDuration = HEARD_YESNO_MS + "ms";
+  const node = h("div", { class: "question" + (heard ? " heard" : ""), id: "question" },
+    heard ? h("div", { class: "q-head" },
+      h("span", { class: "q-pill" }, icon("mic", 14), "Heard a question"),
+      h("span", { class: "q-track", "aria-hidden": "true" }, fill)) : null,
+    button ? h("div", { class: "q-about", id: "question-about" }, photo(button, "q-photo"), h("span", { class: "q-label" }, button.label || "")) : null,
+    h("button", { type: "button", class: "yn yes huge", id: "question-yes", "aria-label": "Yes", onclick: () => answer("yes") }, icon("check", button ? 80 : 120, 2.6), "Yes"),
+    h("button", { type: "button", class: "yn no huge", id: "question-no", "aria-label": "No", onclick: () => answer("no") }, icon("cross", button ? 74 : 110, 2.6), "No"),
+    h("button", { type: "button", class: "backpill", id: "question-back", onclick: closeScreen }, icon("grid", 18), "Back to buttons")
   );
-  openScreen("question", node);
+  openScreen("question", node, () => clearTimeout(timer));
+  if (heard) timer = setTimeout(() => { if (S.screenName === "question") closeScreen(); }, HEARD_YESNO_MS);
 }
 
 function setTeach(on) {
@@ -617,6 +838,7 @@ function setTeach(on) {
 function setEdit(on) {
   S.edit = !!on && isAdmin();
   if (S.edit) {
+    S.choice = null;
     stopSpeaking();
     endWait();
   }
@@ -633,6 +855,11 @@ async function openMenu() {
     row("teach", teachOn() ? "Turn Teach mode off" : "Teach mode",
       teachOn() ? "It is on now." : "For showing him: your taps are logged as shown, not as his. Turns itself off after 10 minutes.",
       () => { closeScreen(); setTeach(!teachOn()); }, { id: "menu-teach" }),
+    row("mic", S.listening ? "Turn Listening off" : "Listening",
+      S.listening ? "It is on now: the phone listens for an answer after it speaks."
+        : "After the phone speaks it listens for an answer and shows Yes / No for a question. Sound goes to the home server to be understood and is not kept.",
+      () => { closeScreen(); setListening(!S.listening).then((ok) => { if (ok) toast(S.listening ? "Listening is on." : "Listening is off."); }); },
+      { id: "menu-listen", "aria-pressed": S.listening ? "true" : "false" }),
     row("star", "Find it", "Practice together: the phone says a button, he finds it.",
       () => { closeScreen(); openPractice(ctx); }, { id: "menu-practice" }),
     row("check", "Big Yes / No", "Fills the screen with Yes and No for a question.",
@@ -851,6 +1078,18 @@ async function boot() {
   S.role = (await kvGet("role").catch(() => null)) || null;
   S.name = (await kvGet("name").catch(() => "")) || "";
 
+  S.listening = (await kvGet("listening").catch(() => false)) === true;
+  if (S.listening) {
+    // Remembered as on: open the microphone at the first touch (browsers want a touch first).
+    const wake = () => {
+      window.removeEventListener("touchend", wake, true);
+      window.removeEventListener("click", wake, true);
+      reviveMic();
+    };
+    window.addEventListener("touchend", wake, true);
+    window.addEventListener("click", wake, true);
+  }
+
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
   await loadCachedBoard().catch((e) => console.warn("no saved board", e));
@@ -901,6 +1140,6 @@ async function boot() {
 }
 
 // Local testing only: lets tools/smoke_test.mjs look at the app's state.
-if (location.hostname === "localhost" || location.hostname === "127.0.0.1") window.__tb = { state: S, store };
+if (location.hostname === "localhost" || location.hostname === "127.0.0.1") window.__tb = { state: S, store, micInfo };
 
 boot();
