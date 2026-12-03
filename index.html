@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Talk Buttons</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#121212">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Talk">
+<meta name="format-detection" content="telephone=no">
+<meta name="robots" content="noindex">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app" hidden>
+  <div id="banner" hidden></div>
+  <header id="top"></header>
+  <main id="content" class="scroller"></main>
+  <div id="nowbar"></div>
+  <div id="yesno">
+    <button type="button" id="yes" class="yn yes" aria-label="Yes">
+      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"></path></svg>
+      Yes
+    </button>
+    <button type="button" id="no" class="yn no" aria-label="No">
+      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12 M18 6L6 18"></path></svg>
+      No
+    </button>
+  </div>
+  <nav id="tabs" aria-label="Screens"></nav>
+</div>
+<div id="screen" hidden></div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<noscript><p style="color:#fff;padding:24px;font-family:system-ui">Talk Buttons needs JavaScript.</p></noscript>
+<script src="version.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
