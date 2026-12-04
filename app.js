@@ -26,7 +26,7 @@ const USAGE_EVENTS = new Set(["tap", "yes", "no", "repeat", "wait_end", "say_aga
 const $ = (id) => document.getElementById(id);
 const el = {
   app: $("app"), banner: $("banner"), top: $("top"), content: $("content"),
-  nowbar: $("nowbar"), yes: $("yes"), no: $("no"), tabs: $("tabs"),
+  nowbar: $("nowbar"), corebar: $("corebar"), yes: $("yes"), no: $("no"), tabs: $("tabs"),
   screen: $("screen"), toast: $("toast")
 };
 
@@ -366,7 +366,7 @@ function sayButton(b, how) {
   S.lastButtonId = b.id;
   // lockId: the button that is locked while waiting. offer: "Say it again" afterwards.
   const w = S.wait = {
-    buttonId: b.id, lockId: b.id, listenButtonId: b.id, convId: conv.id, now: S.now,
+    buttonId: b.id, lockId: b.id, listenButtonId: b.id, convId: conv.id, now: S.now, startedAt: Date.now(),
     timer: null, cap: null, counting: false, listening: false, thinking: false, ms: 0, offer: true
   };
   renderNow();
@@ -390,11 +390,8 @@ function tapButton(b) {
   if (S.edit) return openEditor(ctx, b);
   reviveMic();
   if (S.wait && S.wait.lockId === b.id) {
-    // Locked while waiting: logged, not spoken.
-    log("repeat", { button_id: b.id, conv_id: S.wait.convId });
-    bumpConversation(false);
-    nudgeLocked(b.id);
-    return;
+    if (!repeatGetsSpoken(b)) return;
+    return sayButton(b, "again");
   }
   sayButton(b, "tap");
 }
@@ -429,13 +426,23 @@ function sayNowAgain() {
   if (!now) return;
   if (now.kind === "yes" || now.kind === "no") return sayYesNo(now.kind);
   const b = buttonById(now.id) || now.button;
-  if (S.wait && S.wait.lockId === b.id) {
-    log("repeat", { button_id: b.id, conv_id: S.wait.convId });
-    bumpConversation(false);
-    nudgeLocked(b.id);
-    return;
-  }
+  if (S.wait && S.wait.lockId === b.id && !repeatGetsSpoken(b)) return;
   sayButton(b, "again");
+}
+
+// Repeating is often how he says "I mean it", so a repeat during the wait is
+// spoken again. Only fast mashing (taps under 1.5 s apart) is held back.
+// Every repeat is still logged as a sign of urgency.
+const MASH_MS = 1500;
+function repeatGetsSpoken(b) {
+  const w = S.wait;
+  log("repeat", { button_id: b.id, conv_id: w.convId });
+  bumpConversation(false);
+  const now = Date.now();
+  const mashing = now - (w.lastTapAt || w.startedAt || 0) < MASH_MS;
+  w.lastTapAt = now;
+  if (mashing) nudgeLocked(b.id);
+  return !mashing;
 }
 
 function nudgeLocked(id) {
@@ -489,8 +496,16 @@ function renderAll() {
   renderBanner();
   renderTop();
   renderContent();
+  renderCore();
   renderNow();
   renderTabs();
+}
+
+/** Quick words (Stop, More, All done, Don't like): a fixed row above Yes/No on every screen. */
+function renderCore() {
+  const list = buttonsOf("core").slice().sort((a, b) => a.slot - b.slot).slice(0, 4);
+  el.corebar.hidden = !list.length;
+  el.corebar.replaceChildren(...list.map((b) => card(b, "core")));
 }
 
 function renderBanner() {
