@@ -60,6 +60,25 @@ export function stopSpeaking() {
   try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
 }
 
+// The phone voice is only the fallback (ElevenLabs is the real voice). Android and
+// iPhone usually default to a woman's voice, so pick a man's English voice when the
+// phone has one. Names are the only hint browsers give.
+const MALE_HINTS = /\b(male|man|guy|daniel|alex|fred|aaron|arthur|gordon|rishi|tom|oliver|james|reed|eddy|rocko|grandpa|ralph)\b|en-us-x-(iom|iol|tpd)|en-gb-x-(gbd|rjs)|#male/i;
+const FEMALE_HINTS = /female|woman|samantha|karen|victoria|susan|zira|moira|tessa|fiona|ava|allison|serena|kate|sfg|tpf|tpc/i;
+let chosenVoice;
+function maleVoice() {
+  if (chosenVoice !== undefined && chosenVoice !== null) return chosenVoice;
+  try {
+    const all = (window.speechSynthesis && speechSynthesis.getVoices()) || [];
+    if (!all.length) return null; // list not loaded yet; try again next time
+    const en = all.filter((v) => /^en[-_]/i.test(v.lang || ""));
+    const male = en.filter((v) => MALE_HINTS.test(v.name + " " + v.voiceURI) && !FEMALE_HINTS.test(v.name));
+    const pick = male.find((v) => /en[-_]US/i.test(v.lang) && v.localService) || male.find((v) => /en[-_]US/i.test(v.lang)) || male[0] || null;
+    chosenVoice = pick;
+    return pick;
+  } catch (e) { return null; }
+}
+
 function speakWithPhone(text, token) {
   return new Promise((resolve) => {
     if (!text || !window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") return resolve("none");
@@ -68,6 +87,8 @@ function speakWithPhone(text, token) {
     try {
       const u = new SpeechSynthesisUtterance(text);
       u.lang = document.documentElement.lang || "en-US";
+      const v = maleVoice();
+      if (v) { u.voice = v; u.lang = v.lang; }
       u.rate = 0.95;
       u.onend = () => finish("tts");
       u.onerror = () => finish("none");

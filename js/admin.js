@@ -250,6 +250,7 @@ function dayDate(iso) {
 export function openStats(ctx) {
   const { h, icon, toast } = ctx;
   let days = 7;
+  let who = "him"; // "him" = his phone; "test" = taps made on admin phones (testing)
   let alive = true;
   let previewAudio = null;
 
@@ -266,17 +267,21 @@ export function openStats(ctx) {
   };
 
   const drawChips = () => {
-    chips.replaceChildren(...[7, 28].map((n) => h("button", {
-      type: "button", class: "chip" + (n === days ? " on" : ""), "aria-pressed": n === days ? "true" : "false",
-      onclick: () => { days = n; drawChips(); loadStats(); }
-    }, `${n} days`)));
+    const chip = (on, label, go) => h("button", {
+      type: "button", class: "chip" + (on ? " on" : ""), "aria-pressed": on ? "true" : "false",
+      onclick: () => { go(); drawChips(); loadStats(); }
+    }, label);
+    chips.replaceChildren(
+      chip(who === "him", "Him", () => { who = "him"; }),
+      chip(who === "test", "My testing", () => { who = "test"; }),
+      ...[7, 28].map((n) => chip(n === days, `${n} days`, () => { days = n; })));
   };
 
   async function loadStats() {
     statsBox.replaceChildren(h("p", { class: "muted" }, "Loading the numbers…"));
     let s;
     try {
-      s = await api("/api/stats?days=" + days);
+      s = await api("/api/stats?days=" + days + (who === "test" ? "&who=test" : ""));
     } catch (e) {
       if (alive) statsBox.replaceChildren(h("p", { class: "muted", id: "stats-error" }, e.status === 0 ? "No connection. The numbers live on the server." : "Could not load: " + e.message));
       return;
@@ -358,7 +363,9 @@ export function openStats(ctx) {
     const errBox = errors.length ? cardBox("App errors", errors.map((e) =>
       h("div", { class: "err" }, h("span", { class: "err-t" }, `${(e.t || "").replace("T", " ").slice(0, 16)} · v${e.version || "?"}`), h("span", null, e.message || "")))) : null;
 
-    statsBox.replaceChildren(kpiRow, talks, topBox, progBox, tipsBox, ...(errBox ? [errBox] : []));
+    const testNote = who === "test"
+      ? h("p", { class: "muted small", id: "test-note" }, "Showing taps made on admin phones (your testing). These never count toward his numbers.") : null;
+    statsBox.replaceChildren(...(testNote ? [testNote] : []), kpiRow, talks, topBox, progBox, tipsBox, ...(errBox ? [errBox] : []));
   }
 
   async function loadNotes() {
@@ -430,11 +437,13 @@ export function openStats(ctx) {
         saveTiming));
 
     const draw = (voices, current) => {
-      if (!voices.length) return body.replaceChildren(h("p", { class: "muted" }, "No voices to choose from yet."));
+      if (!voices.length) return drawKeyForm();
       body.replaceChildren(...voices.map((v) => {
         const on = v.voice_id === current;
         return h("div", { class: "voice" + (on ? " on" : ""), "data-voice": v.voice_id },
-          h("span", { class: "voice-name" }, v.name || v.voice_id, on ? h("span", { class: "tag small" }, "IN USE") : null),
+          h("span", { class: "voice-name" }, v.name || v.voice_id,
+            v.gender ? h("span", { class: "muted small" }, " · " + (v.gender === "male" ? "man" : v.gender === "female" ? "woman" : v.gender)) : null,
+            on ? h("span", { class: "tag small" }, "IN USE") : null),
           v.preview_url ? h("button", {
             type: "button", class: "soft slim", "aria-label": `Hear ${v.name || "voice"}`,
             onclick: () => {
@@ -463,6 +472,31 @@ export function openStats(ctx) {
           }, "Use"));
       }));
     };
+    // No ElevenLabs key on the mini yet: paste it here once. It is checked with
+    // ElevenLabs and saved only on the mini (never in the app or on GitHub).
+    function drawKeyForm() {
+      const keyInput = h("input", { type: "password", class: "field", id: "el-key", autocomplete: "off", placeholder: "ElevenLabs API key" });
+      const saveKey = h("button", { type: "button", class: "soft", id: "el-save" }, "Save key");
+      saveKey.addEventListener("click", async () => {
+        const key = keyInput.value.trim();
+        if (!key) return toast("Paste the key first.");
+        saveKey.disabled = true;
+        try {
+          await api("/api/settings", { method: "POST", body: { elevenlabs_key: key } });
+          keyInput.value = "";
+          toast("Key saved on the mini. Making his voice for every button now; it takes a minute or two.", 6000);
+          setTimeout(() => { ctx.refresh().catch(() => {}); }, 60000);
+          const voices = await api("/api/voices");
+          draw(Array.isArray(voices) ? voices : [], (ctx.store.board.settings || {}).voice_id);
+        } catch (e) {
+          saveKey.disabled = false;
+          toast(e.status === 0 ? "No connection." : "Key not saved: " + e.message, 6000);
+        }
+      });
+      body.replaceChildren(
+        h("p", { class: "muted" }, "Buttons use the phone's own voice until the ElevenLabs key is on the mini. Paste it once (elevenlabs.io → Developers → API keys). It is saved on the mini only."),
+        keyInput, saveKey);
+    }
     try {
       const voices = await api("/api/voices");
       if (alive) draw(Array.isArray(voices) ? voices : [], settings.voice_id);

@@ -4,7 +4,7 @@ const DEFAULT_API_BASE = "https://macmini.taila66173.ts.net:10000/aac";
 // Admin phones show the same board. By default their taps are NOT logged as
 // usage (tap / yes / no / practice ...), so testing from the admin phone does
 // not pollute the learner's numbers or fire urgent pings. Set to true to log.
-export const ADMIN_LOGS_USAGE = false;
+export const ADMIN_LOGS_USAGE = true; // logged as the admin phone; "His week" keeps them apart (My testing view)
 
 function isLocalHost(hostname) {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
