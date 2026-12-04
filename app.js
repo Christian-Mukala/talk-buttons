@@ -260,9 +260,12 @@ async function listenFor(w, ms) {
 /** Someone said something. Every question gets Yes / No. */
 function onHeard(w, res) {
   const kind = String(res.kind);
-  log("heard", { kind, conv_id: w.convId, button_id: w.buttonId });
+  // Admin phones (testing) keep the words so the test can be read back in "My testing".
+  // His phone never sends them, and the server drops them from any non-admin phone.
+  const words = isAdmin() && typeof res.text === "string" ? res.text.slice(0, 300) : "";
+  log("heard", words ? { kind, conv_id: w.convId, button_id: w.buttonId, message: words } : { kind, conv_id: w.convId, button_id: w.buttonId });
   finishWait(w, "answered");
-  // Admin tokens get the words back, for testing only. Shown briefly, never kept.
+  // Admin tokens get the words back, for testing only.
   if (isAdmin() && typeof res.text === "string" && res.text) showHeardBubble(res.text);
   if (S.edit || (S.screenName && S.screenName !== "bigwords")) return;
   if (S.screenName === "bigwords") closeScreen();

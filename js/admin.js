@@ -365,7 +365,23 @@ export function openStats(ctx) {
 
     const testNote = who === "test"
       ? h("p", { class: "muted small", id: "test-note" }, "Showing taps made on admin phones (your testing). These never count toward his numbers.") : null;
-    statsBox.replaceChildren(...(testNote ? [testNote] : []), kpiRow, talks, topBox, progBox, tipsBox, ...(errBox ? [errBox] : []));
+    // My testing: the conversation as a script (what was tapped, what was heard).
+    let scriptBox = null;
+    if (who === "test") {
+      const lines = list(s.script);
+      const time = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }); };
+      const KIND = { yesno: "yes/no question", choice: "this-or-that", who: "who question", open: "open question", reply: "a reply" };
+      scriptBox = cardBox("Conversation log", lines.length ? lines.map((l) => {
+        let text;
+        if (l.type === "heard") text = h("span", null, "Heard: ", h("b", null, l.text ? `“${l.text}”` : "(words not kept)"), h("span", { class: "muted small" }, ` → ${KIND[l.kind] || l.kind}`));
+        else if (l.type === "unanswered") text = h("span", { class: "muted" }, "…no reply heard");
+        else if (l.type === "conv_end") text = h("span", { class: "muted" }, "— talk ended —");
+        else text = h("span", null, "Tapped ", h("b", null, l.label || l.type));
+        return h("div", { class: "err" }, h("span", { class: "err-t" }, time(l.t)), text);
+      }) : h("p", { class: "muted" }, "No test talks yet. Words are kept only for admin phones."));
+      scriptBox.id = "script";
+    }
+    statsBox.replaceChildren(...(testNote ? [testNote] : []), ...(scriptBox ? [scriptBox] : []), kpiRow, talks, topBox, progBox, tipsBox, ...(errBox ? [errBox] : []));
   }
 
   async function loadNotes() {
