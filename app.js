@@ -933,8 +933,31 @@ function showSetup(message) {
     h("img", { src: "icons/icon-192.png", alt: "", width: 96, height: 96, class: "setup-icon" }),
     h("h1", null, "Not set up yet"),
     h("p", { id: "setup-msg" }, message || "This phone has not been paired. Ask for a pairing link, then open it in this app or paste it below."),
+    h("button", {
+      type: "button", class: "primary", id: "pair-paste", onclick: async () => {
+        try { input.value = (await navigator.clipboard.readText()) || ""; } catch (e) { return toast("Could not paste. Hold the box below and tap Paste."); }
+        submit();
+      }
+    }, "Paste link"),
     input,
-    h("button", { type: "button", class: "primary", id: "pair-go", onclick: submit }, "Pair this phone"),
+    h("button", { type: "button", class: "soft", id: "pair-go", onclick: submit }, "Pair this phone"),
+    h("p", { class: "fineprint" }, "Version " + APP_VERSION)
+  ));
+}
+
+function showInstall(link) {
+  el.app.hidden = true;
+  const copy = h("button", {
+    type: "button", class: "primary", id: "install-copy", onclick: async () => {
+      try { await navigator.clipboard.writeText(link); copy.textContent = "Copied ✓"; } catch (e) { toast("Could not copy. Try again."); }
+    }
+  }, "1. Copy link");
+  openScreen("setup", h("div", { class: "setup" },
+    h("img", { src: "icons/icon-192.png", alt: "", width: 96, height: 96, class: "setup-icon" }),
+    h("h1", null, "Install Talk Buttons"),
+    copy,
+    h("p", null, "2. Tap the Share button below, then Add to Home Screen."),
+    h("p", null, "3. Open Talk Buttons from the Home Screen and tap Paste link."),
     h("p", { class: "fineprint" }, "Version " + APP_VERSION)
   ));
 }
@@ -1089,6 +1112,18 @@ async function boot() {
     history.replaceState(null, "", location.pathname + location.search);
     location.reload();
   });
+
+  // iPhone: a pairing link opened in Safari (e.g. from a QR code) must reach the
+  // Home Screen app, which has its own storage. Offer to copy it, then install.
+  const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const standalone = navigator.standalone === true || (window.matchMedia && matchMedia("(display-mode: standalone)").matches);
+  const hashToken = tokenFromText(location.hash);
+  if (isIOS && !standalone && hashToken) {
+    const link = location.href;
+    await savePairing(hashToken);
+    history.replaceState(null, "", location.pathname + location.search);
+    return showInstall(link);
+  }
 
   S.token = await readPairing();
   if (!S.token) return showSetup();
