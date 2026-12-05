@@ -878,6 +878,8 @@ async function openMenu() {
         : "After the phone speaks it listens for an answer and shows Yes / No for a question. Sound goes to the home server to be understood and is not kept.",
       () => { closeScreen(); setListening(!S.listening).then((ok) => { if (ok) toast(S.listening ? "Listening is on." : "Listening is off."); }); },
       { id: "menu-listen", "aria-pressed": S.listening ? "true" : "false" }),
+    row("speaker", "His voice", "Hear the voices and pick the one he speaks with.",
+      () => { closeScreen(); openVoicePick(false); }, { id: "menu-voice" }),
     row("star", "Find it", "Practice together: the phone says a button, he finds it.",
       () => { closeScreen(); openPractice(ctx); }, { id: "menu-practice" }),
     row("check", "Big Yes / No", "Fills the screen with Yes and No for a question.",
@@ -906,6 +908,55 @@ async function openMenu() {
         (waitingToSend ? `${waitingToSend} waiting to send` : "everything sent"))
     ));
   openScreen("menu", node);
+}
+
+// ---------------------------------------------------------------- his voice
+
+// First start on his phone (and later from the helper menu): he hears each voice
+// and picks the one he wants to speak with. Only men's standard voices are offered.
+async function openVoicePick(firstRun) {
+  let data;
+  try { data = await api("/api/voice-pick", { timeout: 60000 }); }
+  catch (e) { if (!firstRun) toast("Could not reach the server for the voices."); return; }
+  const voices = (data && data.voices) || [];
+  if (!voices.length) return;
+  let chosen = data.current || "";
+  const cards = voices.map((v) => {
+    const c = h("button", {
+      type: "button", class: "voice-card" + (v.voice_id === chosen ? " on" : ""), "aria-label": v.name,
+      onclick: () => {
+        touched();
+        chosen = v.voice_id;
+        cards.forEach((x) => x.classList.toggle("on", x === c));
+        go.disabled = false;
+        speak({ audio: v.sample || "", text: "Hi! This is my voice.", direct: true });
+      }
+    }, h("span", { class: "voice-icon" }, icon("speaker", 44)), h("span", { class: "voice-name" }, v.name));
+    return c;
+  });
+  const go = h("button", { type: "button", class: "primary voice-go", disabled: !chosen, onclick: async () => {
+    stopSpeaking();
+    const pick = voices.find((v) => v.voice_id === chosen);
+    if (!pick) return;
+    log("voice_pick", { voice: pick.name });
+    await kvSet("voice_picked", true);
+    if (pick.voice_id === data.current) { closeScreen(); return toast("Voice: " + pick.name); }
+    showLoading("Making the buttons in " + pick.name + "'s voice. About a minute…");
+    try { await api("/api/voice-pick", { method: "POST", body: { voice_id: pick.voice_id }, timeout: 180000 }); }
+    catch (e) { /* still finishing on the server; the next refresh brings it */ }
+    await refreshAndRender();
+    closeScreen();
+    el.app.hidden = false;
+    toast("Voice: " + pick.name);
+  } }, icon("check", 28, 3), "This one");
+  const later = h("button", { type: "button", class: "soft slim", onclick: async () => {
+    stopSpeaking(); await kvSet("voice_picked", true); closeScreen();
+  } }, firstRun ? "Later" : "Close");
+  openScreen("voice", h("div", { class: "setup voice-pick" },
+    h("h1", null, "Pick your voice"),
+    h("p", null, "Tap each one to hear it, then tap This one."),
+    h("div", { class: "voice-grid" }, cards),
+    go, later));
 }
 
 // ---------------------------------------------------------------- setup / pairing
@@ -1163,7 +1214,9 @@ async function boot() {
           ? "This phone needs the internet the first time, to fetch the buttons. Server: " + new URL(API_BASE).host
           : "The server did not send the buttons" + (res.error ? ` (${res.error.message}).` : "."),
         firstLoad);
+      return;
     }
+    if (S.role === "device" && !S.screenName && !(await kvGet("voice_picked").catch(() => false))) openVoicePick(true);
   };
   await firstLoad();
 

@@ -518,3 +518,12 @@ textarea.field { padding: 10px; min-height: 96px; resize: none; line-height: 1.4
   background: #2E2E2E; color: #FFFFFF; border-radius: 14px; padding: 9px 13px;
   font-size: 13px; font-weight: 600; line-height: 1.35; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.55);
 }
+
+/* Voice picker */
+.voice-pick { gap: 14px; }
+.voice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; width: 100%; max-width: 360px; }
+.voice-card { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 18px 8px;
+  border-radius: 18px; border: 3px solid transparent; background: var(--card, #1f1f1f); color: inherit; font: inherit; }
+.voice-card.on { border-color: #22c55e; background: rgba(34, 197, 94, 0.15); }
+.voice-name { font-size: 16px; font-weight: 700; }
+.voice-go { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 64px; font-size: 20px; }
