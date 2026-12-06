@@ -744,15 +744,9 @@ function renderNow() {
   clear(el.nowbar);
   el.nowbar.className = "";
   const now = S.now;
-  if (!now) {
-    el.nowbar.append(h("div", { class: "now-main idle" },
-      h("span", { class: "now-thumb tint" }, icon("chat", 26)),
-      h("span", { class: "now-text" },
-        h("span", { class: "now-words" }, "Tap a button to talk"),
-        h("span", { class: "now-sub" }, "Now saying"))
-    ));
-    return;
-  }
+  // Nothing said yet: no bar at all (the "Tap a button to talk" card only took space).
+  el.nowbar.hidden = !now;
+  if (!now) return;
   const waiting = !!S.wait && S.wait.now === now;
   let thumb;
   if (now.kind === "yes") thumb = h("span", { class: "now-thumb yes" }, icon("check", 26, 3));

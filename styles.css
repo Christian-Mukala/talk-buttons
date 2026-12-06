@@ -198,6 +198,7 @@ input, textarea, .selectable { -webkit-user-select: text; user-select: text; }
 .extra.add { background: transparent; outline: 2px dashed var(--line); outline-offset: -2px; color: var(--dim); }
 
 /* ------------------------------------------------------------ now saying / waiting bar */
+#nowbar[hidden] { display: none; }
 #nowbar {
   margin: 0 12px; border-radius: 10px; background: var(--teal-bg);
   display: flex; align-items: center; gap: 8px; padding: 8px 12px 8px 8px; min-height: 60px;
