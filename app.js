@@ -757,22 +757,15 @@ function renderNow() {
   let thumb;
   if (now.kind === "yes") thumb = h("span", { class: "now-thumb yes" }, icon("check", 26, 3));
   else if (now.kind === "no") thumb = h("span", { class: "now-thumb no" }, icon("cross", 26, 3));
-  else thumb = photo(buttonById(now.id) || now.button, "now-thumb" + (waiting && S.wait.lockId ? " dim" : ""));
+  else thumb = photo(buttonById(now.id) || now.button, "now-thumb");
 
-  const text = h("span", { class: "now-text" }, h("span", { class: "now-words" }, now.text));
+  // The bar stays calm while waiting: no countdown, no "listening" words (they
+  // distracted him). The wait and the listening still run underneath.
+  const text = h("span", { class: "now-text" }, h("span", { class: "now-words" }, now.text),
+    h("span", { class: "now-sub" }, "Now saying · hold for big words"));
   if (waiting) {
-    const fill = h("span", { class: "wait-fill" });
-    if (S.wait.counting) {
-      fill.style.animationDuration = S.wait.ms + "ms";
-      fill.classList.add("run");
-    }
-    text.append(h("span", { class: "wait-track", "aria-hidden": "true" }, fill),
-      h("span", { class: "now-sub", id: "wait-sub" }, !S.wait.listening ? "Waiting for an answer"
-        : (S.wait.thinking ? "Working out what was said…" : "Listening for an answer")));
     el.nowbar.classList.add("waiting");
     if (S.wait.listening) el.nowbar.classList.add("listening");
-  } else {
-    text.append(h("span", { class: "now-sub" }, "Now saying · hold for big words"));
   }
 
   const main = h("button", {
