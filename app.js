@@ -744,8 +744,9 @@ function renderNow() {
   clear(el.nowbar);
   el.nowbar.className = "";
   const now = S.now;
-  // Nothing said yet: no bar at all (the "Tap a button to talk" card only took space).
-  el.nowbar.hidden = !now;
+  // Christian (12/6): no bar at all, ever. It is still built below (the big-words
+  // screen and "say it again" read from it) but never shown.
+  el.nowbar.hidden = true;
   if (!now) return;
   const waiting = !!S.wait && S.wait.now === now;
   let thumb;
